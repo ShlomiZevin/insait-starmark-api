@@ -6,6 +6,7 @@ const { parse } = require('csv-parse');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const { Readable } = require('stream');
+const fs = require('fs');
 
 const app = express();
 
@@ -26,6 +27,8 @@ const {
   SFTP_PASS,
   SFTP_REMOTE_PATH = '/InsaitNightly.csv',
   PORT = 3000,
+  LOCAL_MODE = false, // 👈 set to true for local CSV read
+  LOCAL_CSV_PATH = './data/InsaitNightly.csv' // 👈 your file
 } = process.env;
 
 let rows = [];     // in-memory cache of CSV rows
@@ -90,11 +93,49 @@ async function fetchCsvBufferFromSftp() {
 
 // ====== Load into memory ======
 async function loadCacheFromSftp() {
-  const buf = await fetchCsvBufferFromSftp();
+  let buf;
+
+  if (LOCAL_MODE === 'true' || LOCAL_MODE === true) {
+    console.log(`📂 Local mode active — reading from ${LOCAL_CSV_PATH}`);
+    buf = fs.readFileSync(LOCAL_CSV_PATH);
+  } else {
+    console.log('🌐 Fetching CSV from SFTP server...');
+    buf = await fetchCsvBufferFromSftp();
+  }
+
   const { headers, out } = await parseCsvFromBuffer(buf);
+
+  // 🧹 Normalize missing fields
+  const normalized = out.map((r, i) => {
+   // If State is missing or empty → set to "None"
+    if (!r.State || !r.State.toString().trim()) {
+      r.State = 'None';
+    }
+
+    // If CurrOffer_Percent missing or not numeric → set to 0
+    if (!r.CurrOffer_Percent || isNaN(parseFloat(r.CurrOffer_Percent))) {
+      r.CurrOffer_Percent = 80;
+      r.CurrOffer_NumPays = 9;
+    } else {
+      r.CurrOffer_Percent = parseFloat(r.CurrOffer_Percent);
+    }
+
+    // If PrevOffer_Percent missing or not numeric → set to 0
+    if (!r.PrevOffer_Percent || isNaN(parseFloat(r.PrevOffer_Percent))) {
+      r.PrevOffer_Percent = 80;
+      r.PrevOffer_NumPays = 9;
+    } else {
+      r.PrevOffer_Percent = parseFloat(r.PrevOffer_Percent);
+    }
+
+    return r;
+  });
+
+  columns = headers;
+  rows = normalized;
   columns = headers;
   rows = out;
-  console.log(`Loaded ${rows.length} rows. Columns: ${columns.join(', ')}`);
+  console.log(`✅ Loaded ${rows.length} rows. Columns: ${columns.join(', ')}`);
 }
 
 // ====== Bootstrap ======
@@ -121,76 +162,143 @@ app.get('/health', (req, res) => {
  */
 app.post('/lookup', (req, res) => {
   try {
-    const { Phone1, SSNlast4, BirthMonth, Zip_Code } = req.body || {};
+    const { Phone1, SSNlast4, BirthMonth, Zip_Code, starmarkID } = req.body || {};
+
+    console.log('🔹 Incoming lookup request:', { Phone1, SSNlast4, BirthMonth, Zip_Code, starmarkID });
 
     const p = Phone1 ? normPhone(Phone1) : null;
     const s = SSNlast4 ? SSNlast4.toString().trim() : null;
     const bm = BirthMonth ? normMonth(BirthMonth) : null;
     const z = Zip_Code ? normZip(Zip_Code) : null;
+    const sid = starmarkID ? starmarkID.toString().trim() : null;
+
+    console.log('🔹 Normalized values:', { p, s, bm, z, sid });
+
+    // 🟢 If only StarmarkID provided → direct lookup
+    if (sid && !p && !s && !bm && !z) {
+      console.log('🔹 Direct StarmarkID lookup triggered...');
+      const matches = rows.filter((r, i) => (r.StarmarkID || '').toString().trim() === sid);
+      console.log(`🔹 Lookup complete by StarmarkID. Found ${matches.length} match(es).`);
+      if (matches.length === 0) {
+        console.warn(`❌ No matches found for StarmarkID: ${sid}`);
+        return res.status(500).json({ error: 'not_found', message: 'No matching record found' });
+      }
+
+      return res.json({ count: matches.length, data: matches[0] || null });
+    }
+
+    // 🟢 If only StarmarkID provided → direct lookup
+    if (p && !sid && !s && !bm && !z) {
+      console.log('🔹 Direct Phone lookup triggered...');
+      const matches = rows.filter((r, i) => {
+        const phones = getPhoneCandidates(r);
+        const phoneMatch = p && phones.includes(p);
+        return phoneMatch;
+      });
+      console.log(`🔹 Lookup complete by Phone. Found ${matches.length} match(es).`);
+      if (matches.length === 0) {
+        console.warn(`❌ No matches found for Phone: ${p}`);
+        return res.status(500).json({ error: 'not_found', message: 'No matching record found' });
+      }
+
+      return res.json({ count: matches.length, data: matches[0] || null });
+    }
 
     // --- determine which valid combo is present ---
-    const hasCombo1 = p && s && bm && !z; // Phone + SSN + BirthMonth
-    const hasCombo2 = p && s && z && !bm; // Phone + SSN + Zip
-    const hasCombo3 = p && bm && z && !s; // Phone + BirthMonth + Zip
+    // combos can use either Phone or StarmarkID
+    const hasCombo1 = (p || sid) && s && bm && !z;
+    const hasCombo2 = (p || sid) && s && z && !bm;
+    const hasCombo3 = (p || sid) && bm && z && !s;
 
-    // if none or invalid mix — reject
+    console.log('🔹 Combo flags:', { hasCombo1, hasCombo2, hasCombo3 });
+
+    // ❌ invalid mix
     if (!(hasCombo1 || hasCombo2 || hasCombo3)) {
+      console.warn('⚠️ Invalid field combination received.');
       return res.status(400).json({
         error: 'invalid_fields',
         message:
-          'Request must include exactly one valid combination: (Phone1+SSNlast4+BirthMonth) OR (Phone1+SSNlast4+Zip_Code) OR (Phone1+BirthMonth+Zip_Code)'
+          'Request must include exactly one valid combination: ' +
+          '(Phone1|StarmarkID + SSNlast4 + BirthMonth) OR ' +
+          '(Phone1|StarmarkID + SSNlast4 + Zip_Code) OR ' +
+          '(Phone1|StarmarkID + BirthMonth + Zip_Code)'
       });
     }
 
     // --- filter matches ---
-    const matches = rows.filter((r) => {
+    const matches = rows.filter((r, i) => {
       const phones = getPhoneCandidates(r);
-      if (!phones.includes(p)) return false;
+      const starmarkMatch = sid && (r.StarmarkID || '').toString().trim() === sid;
+      const phoneMatch = p && phones.includes(p);
 
+      if (!(phoneMatch || starmarkMatch)) return false;
+
+      let comboMatch = false;
       if (hasCombo1) {
-        return (
-          getBirthMonth(r) === bm &&
-          (r.SSNlast4 || '').trim() === s
-        );
+        comboMatch = getBirthMonth(r) === bm && (r.SSNlast4 || '').trim() === s;
+      } else if (hasCombo2) {
+        comboMatch = getZip(r) === z && (r.SSNlast4 || '').trim() === s;
+      } else if (hasCombo3) {
+        comboMatch = getBirthMonth(r) === bm && getZip(r) === z;
       }
 
-      if (hasCombo2) {
-        return (
-          getZip(r) === z &&
-          (r.SSNlast4 || '').trim() === s
-        );
-      }
-
-      if (hasCombo3) {
-        return (
-          getBirthMonth(r) === bm &&
-          getZip(r) === z
-        );
-      }
-
-      return false;
+      if (comboMatch) console.log(`✅ Match found at row index ${i}`);
+      return comboMatch;
     });
 
-    res.json({
-      count: matches.length,
-      data: matches[0] || null
-    });
+    console.log(`🔹 Lookup complete. Found ${matches.length} match(es).`);
+     // ❌ No matches found → fail
+     if (matches.length === 0) {
+      console.warn('❌ No matches found for provided criteria.');
+      return res.status(500).json({ error: 'not_found', message: 'No matching record found' });
+    }
+
+    res.json({ count: matches.length, data: matches[0] || null });
+
   } catch (err) {
-    console.error(err);
+    console.error('❌ Error during lookup:', err);
     res.status(500).json({ error: 'lookup_failed', details: String(err) });
   }
 });
 
 // Force re-fetch from SFTP and reload cache (memory-only)
-app.post('/reload', async (req, res) => {
+app.get('/reload', async (req, res) => {
   try {
-    await loadCacheFromSftp();
+    loadCacheFromSftp();
     res.json({ ok: true, rows: rows.length, columns });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'reload_failed', details: String(err) });
   }
 });
+
+// ====== CHARGE API (dummy setup for one-time payments) ======
+app.post('/charge', (req, res) => {
+  try {
+    const authHeader = req.headers['authorization'] || '';
+    const bearerToken = authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7)
+      : authHeader;
+
+    console.log('💳 Incoming charge request');
+    console.log('🔐 Bearer token:', bearerToken || '(none)');
+    console.log('📦 Request body:', req.body);
+
+    // Dummy success response
+    const response = {
+      reference_number: 'REF-' + Math.floor(Math.random() * 1000000),
+      status: 'success',
+      message: 'Dummy payment processed successfully (simulation mode)',
+      timestamp: new Date().toISOString(),
+    };
+
+    res.status(200).json(response);
+  } catch (err) {
+    console.error('❌ Error in /charge route:', err);
+    res.status(500).json({ error: 'charge_failed', message: String(err) });
+  }
+});
+
 
 // ====== START ======
 bootstrap()
