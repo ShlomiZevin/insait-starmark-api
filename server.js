@@ -300,6 +300,9 @@ app.post('/charge', (req, res) => {
 });
 
 app.post('/lookup2', (req, res) => {
+  if(req.body.verMethod) {
+    req.body[req.body.verMethod] = req.body.verValue;
+  }
   try {
     const {
       Phone1,
