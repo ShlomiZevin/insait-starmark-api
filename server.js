@@ -299,6 +299,132 @@ app.post('/charge', (req, res) => {
   }
 });
 
+app.post('/lookup2', (req, res) => {
+  try {
+    const {
+      Phone1,
+      starmarkID,
+      dob,
+      ssn_last4,
+      zip,
+      email,
+      street_address
+    } = req.body || {};
+
+    console.log('🔹 Incoming verification request:', req.body);
+
+    // Normalize identifier fields
+    const p = Phone1 ? normPhone(Phone1) : null;
+    const sid = starmarkID ? starmarkID.toString().trim() : null;
+
+    // Normalize extra fields
+    const s = ssn_last4 ? ssn_last4.toString().trim() : null;
+    const z = zip ? normZip(zip) : null;
+    const em = email ? email.toString().trim().toLowerCase() : null;
+    const addr = street_address ? street_address.toString().trim().toLowerCase() : null;
+
+    // DOB: expected "MM-DD"
+    let dobMonth = null;
+    let dobDay = null;
+    if (dob) {
+      const parts = dob.split('-');
+      if (parts.length === 2) {
+        dobMonth = parts[0];
+        dobDay = parts[1];
+        dobMonth = (dobMonth || '').toString().padStart(2, '0');
+        dobDay = (dobDay || '').toString().padStart(2, '0');
+      }
+    }
+
+    console.log('🔹 Normalized values:', {
+      p, sid, dobMonth, dobDay, s, z, em, addr
+    });
+
+    // Check if extras exist
+    const hasExtras = !!(dob || s || z || em || addr);
+
+    // -------------------------------
+    // 1️⃣ MUST have identifier
+    // -------------------------------
+    if (!p && !sid) {
+      return res.status(400).json({
+        error: 'missing_identifier',
+        message: 'Either Phone1 or StarmarkID must be provided'
+      });
+    }
+
+    // -------------------------------
+    // 2️⃣ NO extras → direct matching
+    // -------------------------------
+    if (!hasExtras) {
+      // StarmarkID-only lookup
+      if (sid) {
+        const matches = rows.filter(r => (r.StarmarkID || '').toString().trim() === sid);
+        if (matches.length === 0)
+          return res.status(500).json({ error: 'not_found', message: 'No matching record found' });
+
+        return res.json({ verified: true, data: matches[0] });
+      }
+
+      // Phone-only lookup
+      if (p) {
+        const matches = rows.filter(r => getPhoneCandidates(r).includes(p));
+        if (matches.length === 0)
+          return res.status(500).json({ error: 'not_found', message: 'No matching record found' });
+
+        return res.json({ verified: true, data: matches[0] });
+      }
+    }
+
+    // -------------------------------
+    // 3️⃣ Extras provided → must match identifier + extra fields
+    // -------------------------------
+    console.log('🔍 Matching with identifier + verification fields…');
+
+    const matches = rows.filter((r, i) => {
+      // IDENTIFIER MATCH
+      const phoneMatch = p && getPhoneCandidates(r).includes(p);
+      const starmarkMatch = sid && (r.StarmarkID || '').toString().trim() === sid;
+
+      if (!(phoneMatch || starmarkMatch)) return false;
+
+      // EXTRA FIELD MATCHING:
+
+      // DOB check (BirthMonth + BirthDay)
+      if (dob) {
+        const rowMonth = (r.BirthMonth || '').toString().padStart(2, '0');
+        const rowDay = (r.BirthDay || '').toString().padStart(2, '0');
+        if (rowMonth !== dobMonth || rowDay !== dobDay) return false;
+      }
+
+      // SSN last 4
+      if (s && (r.SSNlast4 || '').toString().trim() !== s) return false;
+
+      // ZIP
+      if (z && normZip(r.Zip_Code) !== z) return false;
+
+      // Email
+      if (em && (r.Email || '').toString().trim().toLowerCase() !== em) return false;
+
+      // Street address
+      if (addr && (r.Address1 || '').toString().trim().toLowerCase() !== addr) return false;
+
+      console.log(`✅ Match found at row ${i}`);
+      return true;
+    });
+
+    if (matches.length === 0) {
+      console.warn('❌ No matching record found.');
+      return res.status(500).json({ error: 'not_found', message: 'No matching record found' });
+    }
+
+    return res.json({ verified: true, count: matches.length, data: matches[0] });
+
+  } catch (err) {
+    console.error('❌ Error in lookup:', err);
+    res.status(500).json({ error: 'lookup_failed', message: err.message });
+  }
+});
 
 // ====== START ======
 bootstrap()
